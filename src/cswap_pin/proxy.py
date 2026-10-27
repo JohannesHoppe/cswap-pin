@@ -9788,9 +9788,22 @@ def _clear_handover_mark(certdir: Path) -> bool:
 
     The mark means "a successor is coming"; leaving it after nothing came would
     make the caller's own teardown read "superseded" and keep the wiring
-    pointing at a port nobody serves. The record described a daemon that has
-    already stopped, so there is nothing left to preserve — the port to reclaim
-    lives in the hint (see ``read_port_hint``).
+    pointing at a port nobody serves. USUALLY the record described a daemon
+    that has already stopped, so there is nothing left to preserve — the port
+    to reclaim lives in the hint (see ``read_port_hint``).
+
+    BUT "no successor published a record" IS NOT "the predecessor is gone".
+    A holder that finds the port already answering exits without ever
+    spawning one — correctly, because a daemon is already there — and the
+    wait loop still times out with nothing new on disk. Deleting the mark then
+    erases the record of a daemon that never stopped: `_is_claimed` reads the
+    missing file as unclaimed and `watch_refcount` tears the live daemon down
+    underneath its open connections (observed 2026-10-27 09:08-09:13Z: a
+    `--heal` against a stalled daemon, then "stopping (refcount)" with 44
+    requests cut). So a displaced pid that is still alive and whose port still
+    answers gets its record RESTORED instead. Same rule as upstream
+    codeslake/cswap-pin 333887b + 1e1dcb8, without the container /health
+    fallback.
 
     RETURNS WHETHER THE MARK IS GONE. The unlink swallowed every OSError and
     returned nothing either way, so a record that could NOT be removed — a
@@ -9806,6 +9819,47 @@ def _clear_handover_mark(certdir: Path) -> bool:
     st = read_daemon_state(certdir)
     if not (st and st.get("handover")):
         return True
+    try:
+        pid = int(st.get("pid") or 0)
+        port = int(st.get("port") or 0)
+    except (TypeError, ValueError):
+        pid = port = 0
+    if pid and port and _port_answers(port) and _pid_alive(pid):
+        # RE-READ, IMMEDIATELY BEFORE THE WRITE: the two checks above cost
+        # real wall time, and a successor can publish its own record in that
+        # window. Only the very same mark (same pid, still a handover) is
+        # restored; anything else means somebody already handled it.
+        current = read_daemon_state(certdir)
+        if not (current and current.get("handover")
+                and int(current.get("pid") or 0) == pid):
+            _log_lifecycle(
+                f"{pid}'s handover mark changed while checking it was "
+                f"still serving {port} — leaving whatever is there now alone"
+            )
+            return True
+        try:
+            write_daemon_state(certdir, port, pid, st.get("fingerprint") or "")
+            _log_lifecycle(
+                f"no successor came, and {pid} is still serving {port} — "
+                f"restoring its record instead of deleting it"
+            )
+            return True
+        except OSError as exc:
+            _log_lifecycle(
+                f"could not restore {pid}'s record ({exc}) — falling back "
+                f"to clearing the mark"
+            )
+    # RE-READ, IMMEDIATELY BEFORE THE UNLINK — same reasoning: never delete a
+    # successor's fresh record in place of the stale mark.
+    if pid:
+        current = read_daemon_state(certdir)
+        if not (current and current.get("handover")
+                and int(current.get("pid") or 0) == pid):
+            _log_lifecycle(
+                f"{pid}'s handover mark changed while deciding whether to "
+                f"clear it — leaving whatever is there now alone"
+            )
+            return True
     try:
         (Path(certdir) / _STATE_FILE).unlink()
         return True

@@ -10210,6 +10210,82 @@ print("OK", port)
             "the wiring pointing at a port nobody serves"
         )
 
+    def case_a_failed_spawn_restores_the_record_of_a_daemon_still_serving(
+        self, tmp_path
+    ):
+        """NO SUCCESSOR IS NOT THE SAME AS NO PREDECESSOR.
+
+        `--heal` against a stalled daemon marks its record as a handover; the
+        new holder finds the port taken and exits without a successor. If the
+        mark is then deleted, the still-running daemon has no record,
+        `_is_claimed` reads it as unclaimed and `watch_refcount` tears it down
+        with its requests in flight (2026-10-27 09:08-09:13Z, 44 cut). A pid
+        that is alive and whose port answers gets its record back, unmarked.
+
+        THE CONTROL is a port nobody answers: the mark is cleared as before.
+        """
+        import os as _os
+        import socket as _socket
+
+        from cswap_pin import proxy as pin_proxy
+
+        def _mark(d, port):
+            d.mkdir(exist_ok=True)
+            pin_proxy.write_daemon_state(d, port, _os.getpid(), "fp", handover=True)
+            assert pin_proxy.read_daemon_state(d).get("handover")
+
+        srv = _socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        try:
+            live = tmp_path / "live"
+            _mark(live, srv.getsockname()[1])
+            assert pin_proxy._clear_handover_mark(live) is True
+            rec = pin_proxy.read_daemon_state(live)
+            assert rec is not None, (
+                "the record of a daemon that is still serving was deleted — "
+                "watch_refcount then tears it down under its open connections"
+            )
+            assert rec["pid"] == _os.getpid() and not rec.get("handover"), rec
+            assert rec["port"] == srv.getsockname()[1] and rec["fingerprint"] == "fp"
+        finally:
+            srv.close()
+
+        # CONTROL: nobody answers the port, so the mark goes.
+        probe = _socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        dead_port = probe.getsockname()[1]
+        probe.close()
+        gone = tmp_path / "gone"
+        _mark(gone, dead_port)
+        assert pin_proxy._clear_handover_mark(gone) is True
+        assert pin_proxy.read_daemon_state(gone) is None, (
+            "CONTROL FAILED: a mark for a port nobody serves was kept"
+        )
+
+    def case_a_mark_replaced_meanwhile_is_left_alone(self, tmp_path, monkeypatch):
+        """A SUCCESSOR'S FRESH RECORD IS NEVER OVERWRITTEN OR DELETED.
+
+        The liveness checks take wall time; a successor may publish its own
+        record in that window. Whatever is on disk then stays as it is.
+        """
+        import os as _os
+
+        from cswap_pin import proxy as pin_proxy
+
+        d = tmp_path / "raced"
+        d.mkdir()
+        pin_proxy.write_daemon_state(d, 41235, _os.getpid(), "old", handover=True)
+
+        def _successor_publishes(port, timeout=0.5):
+            pin_proxy.write_daemon_state(d, 41236, 1, "new")
+            return True
+
+        monkeypatch.setattr(pin_proxy, "_port_answers", _successor_publishes)
+        assert pin_proxy._clear_handover_mark(d) is True
+        rec = pin_proxy.read_daemon_state(d)
+        assert rec == {"port": 41236, "pid": 1, "fingerprint": "new"}, rec
+
     def case_a_deploy_restarts_the_daemon_without_releasing_the_port(
         self, tmp_path
     ):
