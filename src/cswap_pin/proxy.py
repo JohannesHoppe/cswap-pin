@@ -52,6 +52,16 @@ from cswap_pin._host import require
 oauth = require("oauth")
 
 
+# LISTEN BACKLOG. Every Claude Code session on the machine connects here, and
+# a fleet of 40+ sessions reconnects in bursts. When the host is overloaded
+# (load far above the core count, heavy swap) the accept loop falls behind,
+# the queue fills, and macOS answers further connects on loopback with a
+# reset: sessions see ECONNREFUSED while the daemon is alive and serving.
+# The kernel caps the value at kern.ipc.somaxconn (default 128), so raising
+# that sysctl is what makes this number count.
+LISTEN_BACKLOG = 1024
+
+
 class _Chain(NamedTuple):
     """The egress proxy to CONNECT through.
 
@@ -8819,7 +8829,7 @@ class PortHolder:
                 time.sleep(0.05)
         if not port:
             self._srv.bind(("127.0.0.1", 0))
-        self._srv.listen(128)
+        self._srv.listen(LISTEN_BACKLOG)
         self.port = self._srv.getsockname()[1]
         self.daemon_pid: int | None = None
         self._stop = False
@@ -11903,7 +11913,7 @@ class PinProxy:
             except OSError:
                 continue  # taken by something else — fall through to an
                           # ephemeral port
-        self._srv.listen(64)
+        self._srv.listen(LISTEN_BACKLOG)
         self.port = self._srv.getsockname()[1]
         # SAY SO WHEN A CONFIGURED PORT WAS NOT HONOURED. The fall-through
         # above is right — a pin must serve rather than refuse — but silence
@@ -11928,6 +11938,15 @@ class PinProxy:
         by a peer on a launcher that kept accepting alongside its child:
         19 of 60 requests lost in steady state, no restart involved.
         """
+        # RE-ARM THE BACKLOG ON EVERY SOCKET WE SERVE. An inherited socket keeps
+        # the backlog of whoever first called listen() — a holder that has run
+        # for weeks. listen() on a socket that is already listening updates the
+        # queue limit in place (BSD and Linux), so a successor taking over by
+        # handover raises it without the address ever unbinding.
+        try:
+            self._srv.listen(LISTEN_BACKLOG)
+        except OSError as exc:
+            _log_lifecycle(f"could not raise the listen backlog: {exc}")
         self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._accept_thread.start()
         # CLEARED HERE, BEFORE THE THREAD EXISTS TO SEE IT. `release_listener`
